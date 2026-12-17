@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -83,86 +82,25 @@ def fcm_send(http: Http, project: str, message: dict, token: str) -> str:
     return name
 
 
-# ---- 送った印（artifact）を `gh` で取る ----
+# ---- 送った印（actions/cache が戻したフォルダ）を読む ----
 
 
-class Gh(Protocol):
-    def run_list(self, workflow: str) -> list[int]:
-        """同じワークフローの、`main` の枝の最後の成功の run の ID（新しい順。1 件でよい）。"""
-
-    def download(self, run_id: int, pattern: str, dest: Path) -> None: ...
-
-
-class GhCli:
-    """`gh` の呼び出し（`GH_TOKEN`・`GH_REPO` は環境から渡る）。"""
-
-    def __init__(self, runner: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> None:
-        self._run = runner
-
-    def run_list(self, workflow: str) -> list[int]:
-        p = self._run(
-            ["gh", "run", "list", "--workflow", workflow, "--branch", "main", "--status", "success", "--limit", "1", "--json", "databaseId"],
-            capture_output=True, text=True, check=False, timeout=120,
-        )
-        if p.returncode != 0:
-            raise NotifyError("gh run list に失敗しました")
-        try:
-            return [int(r["databaseId"]) for r in json.loads(p.stdout or "[]")]
-        except (ValueError, KeyError, TypeError) as e:
-            raise NotifyError("gh run list の返事が読めません") from e
-
-    def download(self, run_id: int, pattern: str, dest: Path) -> None:
-        p = self._run(
-            ["gh", "run", "download", str(run_id), "-p", pattern, "-D", str(dest)],
-            capture_output=True, text=True, check=False, timeout=300,
-        )
-        if p.returncode != 0:
-            raise NotifyError("gh run download に失敗しました（印の artifact が取れません）")
-
-
-def _attempt_of(path: Path, lang: str) -> int:
-    """`notify_state_<版>_<試行>` の試行の番号（見つからなければ 0）。"""
-    for part in reversed(path.parts):
-        m = re.fullmatch(rf"notify_state_{lang}_(\d+)", part)
-        if m:
-            return int(m.group(1))
-    return 0
-
-
-def read_state_dir(dest: Path, lang: str) -> State | None:
-    """`gh run download` の置き先から、試行のいちばん大きい印を読む。1 つの artifact だけの時は直下に出る場合もある。"""
-    found = sorted(dest.rglob(f"notify_state_{lang}.json"), key=lambda p: _attempt_of(p, lang))
-    if not found:
+def read_prev_state(prev_dir: Path, lang: str) -> State | None:
+    """`actions/cache/restore`（restore-keys で最新）が戻したフォルダから、前の印を読む。
+    ない・壊れている物は None（呼ぶ側が「印がない」として失敗にする）。"""
+    f = prev_dir / f"notify_state_{lang}.json"
+    if not f.is_file():
         return None
-    return parse_state(found[-1].read_text(encoding="utf-8"), lang)
-
-
-def fetch_previous_state(gh: Gh, workflow: str, lang: str, run_id: int, run_attempt: int, workdir: Path) -> State | None:
-    """印を取る（SPEC_131 1.5 節「読み方」）。
-    1. Re-run（試行 2 以上）なら、この run 自身の前の試行の印を先に読む。
-    2. なければ（または 1 回目なら）、同じワークフローの最後の成功の run の印。
-    取れない・壊れている物は None（呼ぶ側が「印がない」として失敗にする）。"""
-    pattern = f"notify_state_{lang}_*"
-    if run_attempt >= 2:
-        own = workdir / "own"
-        own.mkdir(parents=True, exist_ok=True)
-        try:
-            gh.download(run_id, pattern, own)
-            state = read_state_dir(own, lang)
-            if state is not None:
-                return state
-        except NotifyError:
-            pass
-    ids = gh.run_list(workflow)
-    if not ids:
-        return None
-    last = workdir / "last"
-    last.mkdir(parents=True, exist_ok=True)
     try:
-        gh.download(ids[0], pattern, last)
-        return read_state_dir(last, lang)
-    except NotifyError:
+        return parse_state(f.read_text(encoding="utf-8"), lang)
+    except (OSError, UnicodeDecodeError, NotifyError):
         return None
+
+
+def own_run_mark(key: str, lang: str, run_id: int) -> bool:
+    """戻った印のキー（`notify_state_<版>_<run_id>_<試行>`）が、この run 自身の前の試行の物か。"""
+    m = re.fullmatch(rf"notify_state_{lang}_(\d+)_(\d+)", key)
+    return bool(m) and int(m.group(1)) == run_id
 
 
 # ---- 道具の写しの確かめ（SOURCE） ----

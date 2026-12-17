@@ -1,7 +1,9 @@
 # 新しい毎日の話の通知（日本語）。SPEC_131 1.5 節。配信のリポジトリ（quietstudio-packs）の .github/workflows/ に置く。
 # 元はアプリのリポジトリの docs/release_131/notify_workflows/（写すのは PL）。ja・en の 2 本で、違いは版の名前・paths・schedule だけ。
 #
-# - 送る物は「送った印（artifact）」と「いまの公開の目録」の差で決める。push の run が取り消されても、次の run が拾う。
+# - 送る物は「送った印」と「いまの公開の目録」の差で決める。push の run が取り消されても、次の run が拾う。
+# - 印は actions/cache に置く（キー notify_state_<版>_<run_id>_<試行>・restore-keys で最新を戻す）。artifact は Re-run で消えるので使わない
+#   （12/17 に試しのリポジトリで確認）。cache は run の試行に結びつかず、権限（actions: read）も広げずに済む。main の枝の範囲・7 日使われないと消える。
 # - 窓の外（夜）の push は何もせず成功で終わり、朝の schedule が送る。
 # - 秘密を置かない（OIDC）。権限は contents: read・actions: read・id-token: write の 3 つだけ。
 # - `vars.NOTIFY_*` は試しのリポジトリだけが使う変数（本番では定義しない）。
@@ -76,6 +78,16 @@ jobs:
           access_token_scopes: https://www.googleapis.com/auth/firebase.messaging
           create_credentials_file: false
 
+      - name: 前の印を戻す（init は作り直すので要らない）
+        id: mark
+        if: ${{ inputs.init != true }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: notify_mark
+          key: notify_state_ja_${{ github.run_id }}_${{ github.run_attempt }}
+          restore-keys: |
+            notify_state_ja_
+
       - name: 送る
         env:
           NOTIFY_LANG: ja
@@ -87,6 +99,8 @@ jobs:
           NOTIFY_TOPIC_SUFFIX: ${{ inputs.topic_suffix }}
           NOTIFY_LOCAL_MANIFEST: v1/manifest.json
           NOTIFY_OUT_DIR: notify_out
+          NOTIFY_PREV_DIR: notify_mark
+          NOTIFY_PREV_KEY: ${{ steps.mark.outputs.cache-matched-key }}
           NOTIFY_WORK_DIR: notify_work
           FCM_PROJECT_ID: ${{ vars.FCM_PROJECT_ID }}
           FCM_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
@@ -99,21 +113,30 @@ jobs:
           NOTIFY_WINDOW: ${{ vars.NOTIFY_WINDOW }}
         run: .venv/bin/python tools/notify/send_daily.py
 
-      - name: 印を付ける（成功した run は毎回付ける。鎖が切れないように）
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: notify_state_ja_${{ github.run_attempt }}
-          path: notify_out/notify_state_ja.json
-          retention-days: 90
-          if-no-files-found: error
+      - name: 印を置く（成功した run だけ。送った後に cp が失敗したら run を失敗にして気づく）
+        run: |
+          mkdir -p notify_mark
+          cp notify_out/notify_state_ja.json notify_mark/notify_state_ja.json
 
-      - name: 印の実際の保存期限を要約に出す
-        # 印を付けた後のステップは失敗しても run を failure にしない（failure だと次の run が前の印に戻って重複して送る）。
-        # このステップより後ろに、失敗して困るステップを置かないこと。
-        continue-on-error: true
+      - name: 印を付ける（成功した run は毎回付ける。鎖が切れないように。同じキーは上書きできないので run_id と試行を入れる）
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: notify_mark
+          key: notify_state_ja_${{ github.run_id }}_${{ github.run_attempt }}
+
+      - name: 印が cache に付いたか確かめる（save は失敗しても警告だけで通るため。付いていなければ run を失敗にして気づく）
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: notify_state_ja_${{ github.run_attempt }}
+          MARK_KEY: notify_state_ja_${{ github.run_id }}_${{ github.run_attempt }}
+          MARK_REF: ${{ github.ref }}
         run: |
-          exp=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq ".artifacts[] | select(.name==\"${ARTIFACT_NAME}\") | .expires_at" | head -n 1)
-          echo "- 印 ${ARTIFACT_NAME} の保存期限: ${exp:-不明}" >> "$GITHUB_STEP_SUMMARY"
+          for i in 1 2 3 4 5; do
+            line=$(gh api -X GET "repos/${GITHUB_REPOSITORY}/actions/caches" -f key="${MARK_KEY}" -f ref="${MARK_REF}" --jq ".actions_caches[] | select(.key==\"${MARK_KEY}\") | [.id, .created_at, .size_in_bytes] | @tsv" | head -n 1)
+            if [ -n "${line}" ]; then
+              echo "- 印 ${MARK_KEY} を cache に付けました（id・作成・バイト: ${line}）。7 日使われないと消えます" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "- 失敗: 印 ${MARK_KEY} が cache に見つかりません。次の run が前の印に戻り、二重に送る恐れがあります" >> "$GITHUB_STEP_SUMMARY"
+          exit 1

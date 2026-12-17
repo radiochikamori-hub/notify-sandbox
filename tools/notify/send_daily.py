@@ -21,7 +21,7 @@ from typing import Callable, Mapping
 
 import notify_core as core
 from notify_core import NotifyError, State
-from notify_io import Gh, GhCli, Http, UrllibHttp, fcm_send, fetch_previous_state, verify_source
+from notify_io import Http, UrllibHttp, fcm_send, own_run_mark, read_prev_state, verify_source
 
 DEFAULT_BASE = {"ja": "https://packs.quietstudio.net/kowakaru/v1/", "en": "https://packs.quietstudio.net/kowakaru/v1/en/"}
 # 本番の配信のリポジトリ。ここでは試しの変数（TRIAL_VARS）を一切受けない（空でなければ失敗）。取り残しで「送らずに印が進む」のを防ぐ。
@@ -57,12 +57,13 @@ class Config:
     poll_max_wait: float = POLL_MAX_WAIT
     source_commit: str = ""
     repository: str = ""  # GITHUB_REPOSITORY
+    prev_state_dir: Path = Path("notify_mark")  # actions/cache/restore が前の印を戻すフォルダ
+    prev_state_key: str = ""  # 戻った cache のキー（cache-matched-key。ない時は空）
 
 
 @dataclass
 class Deps:
     http: Http
-    gh: Gh
     public_keys: Mapping[str, bytes]
     now: Callable[[], datetime] = lambda: datetime.now(core.JST)
     sleep: Callable[[float], None] = time.sleep
@@ -145,9 +146,17 @@ def run(cfg: Config, deps: Deps, log: list[str] | None = None) -> Outcome:
     # 1. 印を取る（init は作り直すので要らない）
     state: State | None = None
     if not cfg.init:
-        state = fetch_previous_state(deps.gh, cfg.workflow, cfg.lang, cfg.run_id, cfg.run_attempt, cfg.work_dir)
+        state = read_prev_state(cfg.prev_state_dir, cfg.lang)
         if state is None:
-            raise NotifyError("送った印がありません（初めて・90 日より古い・取れない・壊れている）。workflow_dispatch の init=true で作ってください")
+            raise NotifyError("送った印がありません（初めて・7 日使われず消えた・取れない・壊れている）。workflow_dispatch の init=true で作ってください")
+        summary.append(f"印の元: {cfg.prev_state_key or '不明'}")
+        # Re-run の守り: 試行 2 以上で、自分の run の前の試行の印が戻らなかった時は、前の試行が印を付ける前に止まっている。
+        # 送る前に止まったなら送り直すのが正しい（普通の Re-run の使い道）。送った後に止まったなら二重になるので、要約で知らせる。
+        if cfg.run_attempt >= 2 and not own_run_mark(cfg.prev_state_key, cfg.lang, cfg.run_id):
+            summary.append(
+                f"注意: Re-run（試行 {cfg.run_attempt}）ですが、前の試行の印がありません。前の試行が送った後・印を付ける前に止まっていたなら、"
+                "この run は二重に送ります（FCM のログか端末で、前の試行が送ったかを確かめてください）"
+            )
 
     # 2. 時刻の窓（push と schedule。手動は窓に関わらず動く）
     if not manual and cfg.window is not None and not core.in_window(now, cfg.window):
@@ -288,6 +297,8 @@ def config_from_env(env: Mapping[str, str], tool_dir: Path) -> Config:
         token=env.get("FCM_ACCESS_TOKEN", ""),
         run_id=run_id,
         run_attempt=attempt,
+        prev_state_dir=Path(env.get("NOTIFY_PREV_DIR", "") or "notify_mark"),
+        prev_state_key=env.get("NOTIFY_PREV_KEY", ""),
     )
 
 
@@ -314,7 +325,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         cfg = config_from_env(env, tool_dir)
         cfg.source_commit = commit
         keys_file = env.get("NOTIFY_KEYS_FILE", "")
-        deps = Deps(UrllibHttp(), GhCli(), load_keys(Path(keys_file) if keys_file else tool_dir / "keys.json"))
+        deps = Deps(UrllibHttp(), load_keys(Path(keys_file) if keys_file else tool_dir / "keys.json"))
         out = run(cfg, deps, lines)
         _emit(lines, env)
         return 0
