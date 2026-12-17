@@ -1,0 +1,11 @@
+{
+  "commit": "d760ae77fc487fbfc6096389ebb5df7f83a1e0bf",
+  "files": {
+    "keys.json": "846148c397c827f6350bc2d971b90377fb1c99c693fae82908cc9b7cef831334",
+    "make_source.py": "baadc77ea41af6f8e722620477ef4de248cb47b4a329985170a08e4bb49c2bb6",
+    "notify_core.py": "00ab6f6fbc73fd68ad44e7461d00559a93d0409b2bd2f9e774974e8b1ea17ce7",
+    "notify_io.py": "1834936eada952e83c4553ae6a8917ca83a2dabfd7725b2ace6839fd7136da27",
+    "requirements.txt": "f5b5b5fe75fdbb6b64d8b08e37def3e8e2b12295bc906e8e22f58011eed0113d",
+    "send_daily.py": "a5d1fa2868422a1aee6272c9c5c5c4919f13881a0fd182357b37d29d8382fe0d"
+  }
+}

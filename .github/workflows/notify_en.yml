@@ -1,0 +1,119 @@
+# 新しい毎日の話の通知（英語（送る時刻は Q3 の推しで日本語と同じ））。SPEC_131 1.5 節。配信のリポジトリ（quietstudio-packs）の .github/workflows/ に置く。
+# 元はアプリのリポジトリの docs/release_131/notify_workflows/（写すのは PL）。ja・en の 2 本で、違いは版の名前・paths・schedule だけ。
+#
+# - 送る物は「送った印（artifact）」と「いまの公開の目録」の差で決める。push の run が取り消されても、次の run が拾う。
+# - 窓の外（夜）の push は何もせず成功で終わり、朝の schedule が送る。
+# - 秘密を置かない（OIDC）。権限は contents: read・actions: read・id-token: write の 3 つだけ。
+# - `vars.NOTIFY_*` は試しのリポジトリだけが使う変数（本番では定義しない）。
+name: notify-en
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'v1/en/manifest.json'
+  schedule:
+    - cron: '5 22 * * *'   # 日本の 7:05（窓の始まり。Q3 で北米の朝にするなら 5 13・35 13 と窓の設定を替える）
+    - cron: '35 22 * * *'  # 日本の 7:35
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '送らずに、送る中身を要約に出す'
+        type: boolean
+        default: false
+      topic_suffix:
+        description: '試しの送信（_test のトピック。印は変えない）'
+        type: choice
+        options: ['', '_test']
+        default: ''
+      init:
+        description: '印を作り直す（送らない。今の毎日の集を全部済みにする。配信の push の前に行う）'
+        type: boolean
+        default: false
+      force:
+        description: 'pack の集を、印に関わらず 1 通送る'
+        type: boolean
+        default: false
+      pack:
+        description: 'force のときの集の ID（例 p010）'
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: notify-en
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: notify
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 部品を入れる（hash で固定）
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --require-hashes --only-binary=:all: --no-deps -r tools/notify/requirements.txt
+
+      - name: Google の身分（短いトークン。送らない run では要らない）
+        id: auth
+        if: ${{ vars.WIF_PROVIDER != '' && vars.NOTIFY_NO_FCM != 'true' && inputs.dry_run != true && inputs.init != true }}
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.FCM_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/firebase.messaging
+          create_credentials_file: false
+
+      - name: 送る
+        env:
+          NOTIFY_LANG: en
+          NOTIFY_EVENT: ${{ github.event_name }}
+          NOTIFY_DRY_RUN: ${{ inputs.dry_run }}
+          NOTIFY_INIT: ${{ inputs.init }}
+          NOTIFY_FORCE: ${{ inputs.force }}
+          NOTIFY_PACK: ${{ inputs.pack }}
+          NOTIFY_TOPIC_SUFFIX: ${{ inputs.topic_suffix }}
+          NOTIFY_LOCAL_MANIFEST: v1/en/manifest.json
+          NOTIFY_OUT_DIR: notify_out
+          NOTIFY_WORK_DIR: notify_work
+          FCM_PROJECT_ID: ${{ vars.FCM_PROJECT_ID }}
+          FCM_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          GH_TOKEN: ${{ github.token }}
+          # 試しのリポジトリだけの変数（本番では未定義＝空）。
+          NOTIFY_FIXED_SUFFIX: ${{ vars.NOTIFY_FIXED_SUFFIX }}
+          NOTIFY_NO_FCM: ${{ vars.NOTIFY_NO_FCM }}
+          NOTIFY_MANIFEST_BASE: ${{ vars.NOTIFY_MANIFEST_BASE }}
+          NOTIFY_KEYS_FILE: ${{ vars.NOTIFY_KEYS_FILE }}
+          NOTIFY_WINDOW: ${{ vars.NOTIFY_WINDOW }}
+        run: .venv/bin/python tools/notify/send_daily.py
+
+      - name: 印を付ける（成功した run は毎回付ける。鎖が切れないように）
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notify_state_en_${{ github.run_attempt }}
+          path: notify_out/notify_state_en.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: 印の実際の保存期限を要約に出す
+        # 印を付けた後のステップは失敗しても run を failure にしない（failure だと次の run が前の印に戻って重複して送る）。
+        # このステップより後ろに、失敗して困るステップを置かないこと。
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: notify_state_en_${{ github.run_attempt }}
+        run: |
+          exp=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq ".artifacts[] | select(.name==\"${ARTIFACT_NAME}\") | .expires_at" | head -n 1)
+          echo "- 印 ${ARTIFACT_NAME} の保存期限: ${exp:-不明}" >> "$GITHUB_STEP_SUMMARY"
